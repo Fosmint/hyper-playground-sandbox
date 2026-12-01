@@ -1,7 +1,10 @@
 extends Node3D
 ## Физический ragdoll из RigidBody3D-частей, соединённых суставами с ограничениями.
 ## Персонаж смотрит в -Z. Начало координат — на уровне ступней.
-## Режим standing: активные моменты удерживают части вертикально + опорная сила на таз.
+## standing: активные моменты удерживают части вертикально + опорная сила на таз.
+## controlled: поверх standing добавляются ход, поворот, прыжок (силы, без анимаций).
+
+const Palette := preload("res://scripts/core/palette.gd")
 
 const WORLD_LAYER := 1
 const PART_LAYER := 2
@@ -9,46 +12,70 @@ const OBJECT_LAYER := 4
 const STAND_HEIGHT := 0.93
 const GRAVITY := 9.8
 
+# Настройки ходьбы: можно подбирать на устройстве.
+const WALK_SPEED := 2.6
+const WALK_ACCEL := 8.0
+const WALK_MAX_ACC := 12.0
+const SWING_TORQUE := 220.0
+const STEP_FREQ := 1.8
+const TURN_GAIN := 60.0
+const TURN_DAMP := 10.0
+const JUMP_SPEED := 4.2
+const LIMP_TIME := 2.0
+const LIMP_TILT := 0.35
+const GRACE_TIME := 1.5
+
 var standing := false
+var controlled := false
+var move_input := Vector3.ZERO
+var shirt_color: Color = Palette.random_shirt()
+var pants_color: Color = Palette.random_pants()
+var skin_color: Color = Palette.random_skin()
 var parts: Dictionary = {}
 var total_mass := 0.0
 
-var _material: StandardMaterial3D
+var _shirt: StandardMaterial3D
+var _pants: StandardMaterial3D
 var _skin: StandardMaterial3D
+var _shoe: StandardMaterial3D
 var _rids: Array[RID] = []
+var _phase := 0.0
+var _limp := 0.0
+var _grace := 0.0
+var _jump_cd := 0.0
+var _grounded := false
 
 
 func build() -> void:
-	_material = StandardMaterial3D.new()
-	_material.albedo_color = Color.from_hsv(randf(), 0.30, 0.82)
-	_material.roughness = 0.9
-	_skin = StandardMaterial3D.new()
-	_skin.albedo_color = Color(0.93, 0.85, 0.78)
-	_skin.roughness = 0.9
+	_shirt = Palette.flat(shirt_color)
+	_pants = Palette.flat(pants_color)
+	_skin = Palette.flat(skin_color)
+	_shoe = Palette.flat(Palette.SHOE)
 	_add_parts()
+	_add_face()
 	_add_joints()
 	_disable_self_collision()
 	set_standing(false)
 
 
 func _add_parts() -> void:
-	_part("pelvis", "box", Vector3(0.30, 0.16, 0.18), Vector3(0, 0.90, 0), 8.0, 14.0)
-	_part("torso", "box", Vector3(0.34, 0.42, 0.20), Vector3(0, 1.20, 0), 14.0, 14.0)
+	_part("pelvis", "box", Vector3(0.30, 0.16, 0.18), Vector3(0, 0.90, 0), 8.0, 14.0, _pants)
+	_part("torso", "box", Vector3(0.34, 0.42, 0.20), Vector3(0, 1.20, 0), 14.0, 14.0, _shirt)
 	_part("head", "sphere", Vector3(0.12, 0, 0), Vector3(0, 1.58, 0), 4.0, 10.0, _skin)
 	for side in [-1.0, 1.0]:
 		var s := "l" if side < 0.0 else "r"
-		_part("arm_up_" + s, "capsule", Vector3(0.045, 0.30, 0), Vector3(0.24 * side, 1.21, 0), 2.0, 6.0)
+		_part("arm_up_" + s, "capsule", Vector3(0.045, 0.30, 0), Vector3(0.24 * side, 1.21, 0), 2.0, 6.0, _shirt)
 		_part("arm_low_" + s, "capsule", Vector3(0.04, 0.28, 0), Vector3(0.24 * side, 0.92, 0), 1.5, 6.0, _skin)
-		_part("thigh_" + s, "capsule", Vector3(0.065, 0.42, 0), Vector3(0.09 * side, 0.61, 0), 6.0, 12.0)
-		_part("shin_" + s, "capsule", Vector3(0.055, 0.34, 0), Vector3(0.09 * side, 0.23, 0), 4.0, 10.0)
-		_part("foot_" + s, "box", Vector3(0.10, 0.06, 0.24), Vector3(0.09 * side, 0.03, -0.04), 1.5, 8.0)
+		_part("thigh_" + s, "capsule", Vector3(0.065, 0.42, 0), Vector3(0.09 * side, 0.61, 0), 6.0, 12.0, _pants)
+		_part("shin_" + s, "capsule", Vector3(0.055, 0.34, 0), Vector3(0.09 * side, 0.23, 0), 4.0, 10.0, _pants)
+		_part("foot_" + s, "box", Vector3(0.10, 0.06, 0.24), Vector3(0.09 * side, 0.03, -0.04), 1.5, 8.0, _shoe)
 
 
-func _part(pname: String, kind: String, size: Vector3, pos: Vector3, mass: float, gain: float, mat: Material = null) -> RigidBody3D:
+func _part(pname: String, kind: String, size: Vector3, pos: Vector3, mass_kg: float, gain: float, mat: Material) -> RigidBody3D:
 	var body := RigidBody3D.new()
 	body.name = pname
 	body.position = pos
-	body.mass = mass
+	body.mass = mass_kg
 	body.linear_damp = 0.1
 	body.angular_damp = 2.0
 	body.collision_layer = PART_LAYER
@@ -77,8 +104,8 @@ func _part(pname: String, kind: String, size: Vector3, pos: Vector3, mass: float
 			var m := SphereMesh.new()
 			m.radius = size.x
 			m.height = size.x * 2.0
-			m.radial_segments = 16
-			m.rings = 8
+			m.radial_segments = 12
+			m.rings = 6
 			mi.mesh = m
 			longest = size.x * 2.0
 		"capsule":
@@ -89,25 +116,36 @@ func _part(pname: String, kind: String, size: Vector3, pos: Vector3, mass: float
 			var m := CapsuleMesh.new()
 			m.radius = size.x
 			m.height = size.y
-			m.radial_segments = 12
-			m.rings = 4
+			m.radial_segments = 8
+			m.rings = 3
 			mi.mesh = m
 			longest = size.y
-	if mat != null:
-		mi.material_override = mat
-	else:
-		mi.material_override = _material
+	mi.material_override = mat
 	body.add_child(cs)
 	body.add_child(mi)
 	body.add_to_group("grabbable")
 	body.set_meta("ragdoll", self)
 	body.set_meta("gain", gain)
-	body.set_meta("inertia", mass * longest * longest / 12.0)
+	body.set_meta("inertia", mass_kg * longest * longest / 12.0)
 	add_child(body)
 	parts[pname] = body
-	total_mass += mass
+	total_mass += mass_kg
 	_rids.append(body.get_rid())
 	return body
+
+
+func _add_face() -> void:
+	var head: RigidBody3D = parts["head"]
+	var eye_mat := Palette.flat(Palette.DARK)
+	for sx in [-0.045, 0.045]:
+		var eye := MeshInstance3D.new()
+		var m := BoxMesh.new()
+		m.size = Vector3(0.03, 0.045, 0.02)
+		eye.mesh = m
+		eye.material_override = eye_mat
+		eye.position = Vector3(sx, 0.02, -0.11)
+		eye.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		head.add_child(eye)
 
 
 func _add_joints() -> void:
@@ -156,8 +194,10 @@ func _disable_self_collision() -> void:
 
 func set_standing(on: bool) -> void:
 	standing = on
+	_limp = 0.0
+	_grace = GRACE_TIME if on else 0.0
 	for p in parts.values():
-		p.can_sleep = not on
+		p.can_sleep = not (on or controlled)
 		p.sleeping = false
 
 
@@ -165,13 +205,53 @@ func toggle_standing() -> void:
 	set_standing(not standing)
 
 
+func set_controlled(on: bool) -> void:
+	controlled = on
+	if on:
+		set_standing(true)
+	else:
+		move_input = Vector3.ZERO
+		for p in parts.values():
+			p.can_sleep = not standing
+
+
 func get_center() -> Vector3:
 	return parts["pelvis"].global_position
 
 
-func _physics_process(_delta: float) -> void:
-	if not standing or parts.is_empty():
+func jump() -> void:
+	if not _grounded or _jump_cd > 0.0 or _limp > 0.0:
 		return
+	_jump_cd = 0.6
+	for p in parts.values():
+		p.apply_central_impulse(Vector3.UP * p.mass * JUMP_SPEED)
+
+
+func _physics_process(delta: float) -> void:
+	if parts.is_empty() or not (standing or controlled):
+		return
+	if _jump_cd > 0.0:
+		_jump_cd -= delta
+	if _limp > 0.0:
+		_limp -= delta
+		if _limp <= 0.0:
+			_grace = GRACE_TIME
+		return
+	if _grace > 0.0:
+		_grace -= delta
+	else:
+		var torso: RigidBody3D = parts["torso"]
+		if torso.global_transform.basis.y.dot(Vector3.UP) < LIMP_TILT:
+			_limp = LIMP_TIME
+			return
+	var pelvis: RigidBody3D = parts["pelvis"]
+	_balance()
+	_support(pelvis)
+	if controlled:
+		_walk(delta)
+
+
+func _balance() -> void:
 	# Моменты, возвращающие каждую часть в вертикальное положение (PD-регулятор).
 	for p in parts.values():
 		var body: RigidBody3D = p
@@ -180,14 +260,65 @@ func _physics_process(_delta: float) -> void:
 		var err := body.global_transform.basis.y.cross(Vector3.UP)
 		var torque := (err * w * w - body.angular_velocity * 1.6 * w) * inertia
 		body.apply_torque(torque)
+
+
+func _support(pelvis: RigidBody3D) -> void:
 	# Опорная сила на таз, если под ним земля.
-	var pelvis: RigidBody3D = parts["pelvis"]
+	_grounded = false
 	var from := pelvis.global_position
 	var q := PhysicsRayQueryParameters3D.create(from, from + Vector3.DOWN * 1.6, WORLD_LAYER | OBJECT_LAYER)
 	q.exclude = _rids
 	var hit := get_world_3d().direct_space_state.intersect_ray(q)
-	if not hit.is_empty():
-		var dist: float = from.distance_to(hit["position"])
-		var weight := total_mass * GRAVITY
-		var f := weight * 0.5 + (STAND_HEIGHT - dist) * weight * 6.0 - pelvis.linear_velocity.y * weight * 0.6
-		pelvis.apply_central_force(Vector3.UP * clampf(f, 0.0, weight * 1.4))
+	if hit.is_empty():
+		return
+	var dist: float = from.distance_to(hit["position"])
+	_grounded = dist < STAND_HEIGHT + 0.25
+	var weight := total_mass * GRAVITY
+	var f := weight * 0.5 + (STAND_HEIGHT - dist) * weight * 6.0 - pelvis.linear_velocity.y * weight * 0.6
+	pelvis.apply_central_force(Vector3.UP * clampf(f, 0.0, weight * 1.4))
+
+
+func _walk(delta: float) -> void:
+	var dir := Vector3(move_input.x, 0.0, move_input.z)
+	if dir.length() > 1.0:
+		dir = dir.normalized()
+	if dir.length() < 0.08:
+		return
+	var pelvis: RigidBody3D = parts["pelvis"]
+	if _grounded:
+		var hv := Vector3(pelvis.linear_velocity.x, 0.0, pelvis.linear_velocity.z)
+		var acc := (dir * WALK_SPEED - hv) * WALK_ACCEL
+		if acc.length() > WALK_MAX_ACC:
+			acc = acc.normalized() * WALK_MAX_ACC
+		for p in parts.values():
+			p.apply_central_force(acc * p.mass)
+	_turn_toward(dir)
+	_swing_legs(delta, dir)
+
+
+func _turn_toward(dir: Vector3) -> void:
+	var pelvis: RigidBody3D = parts["pelvis"]
+	var fwd := -pelvis.global_transform.basis.z
+	fwd.y = 0.0
+	if fwd.length() < 0.01:
+		return
+	var angle := fwd.normalized().signed_angle_to(dir.normalized(), Vector3.UP)
+	for n in ["pelvis", "torso", "head"]:
+		var b: RigidBody3D = parts[n]
+		var inertia: float = b.get_meta("inertia")
+		var tq := (angle * TURN_GAIN - b.angular_velocity.y * TURN_DAMP) * inertia * 3.0
+		b.apply_torque(Vector3.UP * tq)
+
+
+func _swing_legs(delta: float, dir: Vector3) -> void:
+	_phase += delta * TAU * STEP_FREQ
+	var axis := Vector3.DOWN.cross(dir)
+	var wave := sin(_phase)
+	for side in [-1.0, 1.0]:
+		var s := "l" if side < 0.0 else "r"
+		var thigh: RigidBody3D = parts["thigh_" + s]
+		var t_inertia: float = thigh.get_meta("inertia")
+		thigh.apply_torque(axis * (wave * side * t_inertia * SWING_TORQUE))
+		var arm: RigidBody3D = parts["arm_up_" + s]
+		var a_inertia: float = arm.get_meta("inertia")
+		arm.apply_torque(axis * (-wave * side * a_inertia * SWING_TORQUE * 0.5))

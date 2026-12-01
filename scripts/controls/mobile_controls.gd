@@ -25,6 +25,10 @@ func _ready() -> void:
 	resized.connect(queue_redraw)
 
 
+func get_joy() -> Vector2:
+	return _joy_vec
+
+
 func _joy_center() -> Vector2:
 	return Vector2(JOY_MARGIN, size.y - JOY_MARGIN)
 

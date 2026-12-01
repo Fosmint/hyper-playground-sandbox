@@ -21,14 +21,13 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Install Android SDK packages
         run: |
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          SDKM="$(ls -d $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager | head -1)"
-          if [ ! -e "$ANDROID_HOME/cmdline-tools/latest" ]; then sudo ln -s "$(dirname "$(dirname "$SDKM")")" "$ANDROID_HOME/cmdline-tools/latest"; fi
-          yes | "$SDKM" --sdk_root="$ANDROID_HOME" --licenses > /dev/null || true
-          "$SDKM" --sdk_root="$ANDROID_HOME" "platform-tools" "build-tools;34.0.0" "platforms;android-34" "cmake;3.10.2.4988404" "ndk;23.2.8568313"
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "build-tools;34.0.0" "platforms;android-34" "cmdline-tools;latest" "cmake;3.10.2.4988404" "ndk;23.2.8568313"
 
       - name: Install Godot and export templates
         run: |
@@ -69,7 +68,7 @@ jobs:
       - name: Smoke test (headless physics self-test)
         continue-on-error: true
         run: |
-          godot --headless --path . --fixed-fps 60 --quit-after 400 -- --selftest 2>&1 | tee smoke.log
+          godot --headless --path . --fixed-fps 60 --quit-after 1500 -- --selftest 2>&1 | tee smoke.log
           grep -q "SELFTEST PASS" smoke.log
           ! grep -E "SCRIPT ERROR|Parse Error" smoke.log
 
