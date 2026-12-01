@@ -10,6 +10,8 @@ const MAX_OBJECTS := 40
 const MAX_VEHICLES := 3
 const MAX_LINKS := 30
 const KILL_Y := -20.0
+const MAX_RADIUS := 40.0
+const MAX_HEIGHT := 40.0
 const RagdollScript := preload("res://scripts/ragdoll/ragdoll.gd")
 const PhysicsObjectScript := preload("res://scripts/objects/physics_object.gd")
 const VehicleScript := preload("res://scripts/objects/vehicle.gd")
@@ -132,10 +134,23 @@ func _pos(o) -> Vector3:
 	return o.global_position
 
 
+func _out_of_bounds(p: Vector3) -> bool:
+	return not p.is_finite() or Vector2(p.x, p.z).length() > MAX_RADIUS or p.y > MAX_HEIGHT or p.y < KILL_Y
+
+
 func _physics_process(_delta: float) -> void:
 	for r in ragdolls.duplicate():
-		if r.get_center().y < KILL_Y:
+		if _out_of_bounds(r.get_center()):
+			message.emit("Персонаж улетел за карту и удалён")
 			remove_ragdoll(r)
 	for o in objects.duplicate():
-		if _pos(o).y < KILL_Y:
+		if not is_instance_valid(o) or not _out_of_bounds(_pos(o)):
+			continue
+		if o is RigidBody3D:
+			# Одиночный предмет возвращается на карту.
+			o.linear_velocity = Vector3.ZERO
+			o.angular_velocity = Vector3.ZERO
+			o.global_position = Vector3(randf_range(-2.0, 2.0), 3.0, randf_range(-2.0, 2.0))
+		else:
+			message.emit("Машина улетела за карту и удалена")
 			remove_object(o)

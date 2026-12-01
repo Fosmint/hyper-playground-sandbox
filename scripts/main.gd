@@ -87,10 +87,11 @@ func _build_level() -> void:
 	floor_body.add_child(fmesh)
 	add_child(floor_body)
 
-	_add_static_box(Vector3(0, 0.5, -30.5), Vector3(62, 1, 1), Palette.WALL)
-	_add_static_box(Vector3(0, 0.5, 30.5), Vector3(62, 1, 1), Palette.WALL)
-	_add_static_box(Vector3(-30.5, 0.5, 0), Vector3(1, 1, 62), Palette.WALL)
-	_add_static_box(Vector3(30.5, 0.5, 0), Vector3(1, 1, 62), Palette.WALL)
+	# Стены высотой 6 м, чтобы предметы не перелетали за карту.
+	_add_static_box(Vector3(0, 3, -30.5), Vector3(62, 6, 1), Palette.WALL)
+	_add_static_box(Vector3(0, 3, 30.5), Vector3(62, 6, 1), Palette.WALL)
+	_add_static_box(Vector3(-30.5, 3, 0), Vector3(1, 6, 62), Palette.WALL)
+	_add_static_box(Vector3(30.5, 3, 0), Vector3(1, 6, 62), Palette.WALL)
 	# Платформа, пандус и ступень.
 	_add_static_box(Vector3(6, 0.5, -6), Vector3(6, 1, 6), Palette.PLATFORM)
 	_add_static_box(Vector3(6, 0.35, -0.5), Vector3(6, 0.3, 5.1), Palette.RAMP, Vector3(11.3, 0, 0))
@@ -299,8 +300,18 @@ func _selftest() -> void:
 	r.move_input = Vector3(0, 0, -1)
 	await get_tree().create_timer(3.0).timeout
 	var p2: Vector3 = r.get_center()
-	print("WALKTEST dz=", p2.z - p.z, " y=", p2.y)
+	var walked := Vector2(p2.x - p.x, p2.z - p.z).length()
+	var up_dot: float = r.parts["torso"].global_transform.basis.y.dot(Vector3.UP)
+	var walk_ok := walked > 2.0 and up_dot > 0.7
+	print("WALKTEST ", "PASS" if walk_ok else "FAIL", " dist=", walked, " up_dot=", up_dot, " y=", p2.y)
 	r.set_controlled(false)
+
+	# Выброс за карту: предмет на 55 м должен вернуться в пределы 40 м.
+	var box = spawn.objects[0]
+	box.global_position = Vector3(55, 5, 0)
+	await get_tree().create_timer(0.3).timeout
+	var bp: Vector3 = box.global_position
+	print("OOBTEST ", "PASS" if Vector2(bp.x, bp.z).length() < 40.0 else "FAIL", " pos=", bp)
 
 	var c0: Vector3 = car.get_center()
 	print("CARMOTOR ", car.cycle_motor())

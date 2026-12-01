@@ -13,10 +13,18 @@ const STAND_HEIGHT := 0.93
 const GRAVITY := 9.8
 
 # Настройки ходьбы: можно подбирать на устройстве.
-const WALK_SPEED := 2.6
-const WALK_ACCEL := 8.0
-const WALK_MAX_ACC := 12.0
-const SWING_TORQUE := 220.0
+const WALK_SPEED := 2.2
+const WALK_ACCEL := 6.0
+const WALK_MAX_ACC := 7.0
+const WALK_RAMP_TIME := 0.5      # плавный набор скорости, с
+const WALK_TILT_FREE := 0.15     # наклон торса (рад), до которого ход идёт на полную
+const WALK_TILT_LIMIT := 0.5     # при таком наклоне движущая сила падает до нуля
+const FOOT_FRICTION := 0.9
+const FOOT_FRICTION_WALK := 0.3  # скользкие ступни при ходьбе, чтобы тело не опрокидывалось вперёд
+const SWING_TORQUE := 70.0
+const ARM_SWING_TORQUE := 12.0
+const MAX_LIN_SPEED := 18.0      # защита от выбросов за карту
+const MAX_ANG_SPEED := 20.0
 const STEP_FREQ := 1.8
 const TURN_GAIN := 60.0
 const TURN_DAMP := 10.0
@@ -44,6 +52,8 @@ var _limp := 0.0
 var _grace := 0.0
 var _jump_cd := 0.0
 var _grounded := false
+var _walk_ramp := 0.0
+var _feet_slick := false
 
 
 func build() -> void:
@@ -211,6 +221,7 @@ func set_controlled(on: bool) -> void:
 		set_standing(true)
 	else:
 		move_input = Vector3.ZERO
+		_release_walk()
 		for p in parts.values():
 			p.can_sleep = not standing
 
@@ -228,12 +239,16 @@ func jump() -> void:
 
 
 func _physics_process(delta: float) -> void:
-	if parts.is_empty() or not (standing or controlled):
+	if parts.is_empty():
+		return
+	_clamp_velocities()
+	if not (standing or controlled):
 		return
 	if _jump_cd > 0.0:
 		_jump_cd -= delta
 	if _limp > 0.0:
 		_limp -= delta
+		_release_walk()
 		if _limp <= 0.0:
 			_grace = GRACE_TIME
 		return
@@ -243,12 +258,15 @@ func _physics_process(delta: float) -> void:
 		var torso: RigidBody3D = parts["torso"]
 		if torso.global_transform.basis.y.dot(Vector3.UP) < LIMP_TILT:
 			_limp = LIMP_TIME
+			_release_walk()
 			return
 	var pelvis: RigidBody3D = parts["pelvis"]
 	_balance()
 	_support(pelvis)
 	if controlled:
 		_walk(delta)
+	else:
+		_release_walk()
 
 
 func _balance() -> void:
@@ -283,15 +301,27 @@ func _walk(delta: float) -> void:
 	if dir.length() > 1.0:
 		dir = dir.normalized()
 	if dir.length() < 0.08:
+		_release_walk()
 		return
+	_set_feet_slick(true)
+	_walk_ramp = minf(_walk_ramp + delta / WALK_RAMP_TIME, 1.0)
 	var pelvis: RigidBody3D = parts["pelvis"]
+	var torso: RigidBody3D = parts["torso"]
+	# Коррекция по наклону торса: чем сильнее крен, тем слабее движущая сила.
+	var tilt := acos(clampf(torso.global_transform.basis.y.dot(Vector3.UP), -1.0, 1.0))
+	var tilt_k := clampf(1.0 - (tilt - WALK_TILT_FREE) / (WALK_TILT_LIMIT - WALK_TILT_FREE), 0.0, 1.0)
 	if _grounded:
 		var hv := Vector3(pelvis.linear_velocity.x, 0.0, pelvis.linear_velocity.z)
-		var acc := (dir * WALK_SPEED - hv) * WALK_ACCEL
-		if acc.length() > WALK_MAX_ACC:
-			acc = acc.normalized() * WALK_MAX_ACC
-		for p in parts.values():
-			p.apply_central_force(acc * p.mass)
+		var acc := (dir * WALK_SPEED * _walk_ramp - hv) * WALK_ACCEL
+		var max_acc := WALK_MAX_ACC * tilt_k
+		if acc.length() > max_acc:
+			acc = acc.normalized() * max_acc
+		# Сила на всё тело кроме ступней: ступни цепляются за землю и опрокидывали бы тело.
+		for n in parts:
+			if n.begins_with("foot_"):
+				continue
+			var b: RigidBody3D = parts[n]
+			b.apply_central_force(acc * b.mass)
 	_turn_toward(dir)
 	_swing_legs(delta, dir)
 
@@ -302,7 +332,7 @@ func _turn_toward(dir: Vector3) -> void:
 	fwd.y = 0.0
 	if fwd.length() < 0.01:
 		return
-	var angle := fwd.normalized().signed_angle_to(dir.normalized(), Vector3.UP)
+	var angle := clampf(fwd.normalized().signed_angle_to(dir.normalized(), Vector3.UP), -1.2, 1.2)
 	for n in ["pelvis", "torso", "head"]:
 		var b: RigidBody3D = parts[n]
 		var inertia: float = b.get_meta("inertia")
@@ -321,4 +351,32 @@ func _swing_legs(delta: float, dir: Vector3) -> void:
 		thigh.apply_torque(axis * (wave * side * t_inertia * SWING_TORQUE))
 		var arm: RigidBody3D = parts["arm_up_" + s]
 		var a_inertia: float = arm.get_meta("inertia")
-		arm.apply_torque(axis * (-wave * side * a_inertia * SWING_TORQUE * 0.5))
+		arm.apply_torque(axis * (-wave * side * a_inertia * ARM_SWING_TORQUE))
+
+
+func _release_walk() -> void:
+	_walk_ramp = 0.0
+	_set_feet_slick(false)
+
+
+func _set_feet_slick(on: bool) -> void:
+	if on == _feet_slick:
+		return
+	_feet_slick = on
+	for s in ["l", "r"]:
+		var foot: RigidBody3D = parts["foot_" + s]
+		foot.physics_material_override.friction = FOOT_FRICTION_WALK if on else FOOT_FRICTION
+
+
+func _clamp_velocities() -> void:
+	# Ограничение скоростей: защита от физических выбросов.
+	for p in parts.values():
+		var b: RigidBody3D = p
+		if not b.linear_velocity.is_finite() or not b.angular_velocity.is_finite():
+			b.linear_velocity = Vector3.ZERO
+			b.angular_velocity = Vector3.ZERO
+			continue
+		if b.linear_velocity.length_squared() > MAX_LIN_SPEED * MAX_LIN_SPEED:
+			b.linear_velocity = b.linear_velocity.limit_length(MAX_LIN_SPEED)
+		if b.angular_velocity.length_squared() > MAX_ANG_SPEED * MAX_ANG_SPEED:
+			b.angular_velocity = b.angular_velocity.limit_length(MAX_ANG_SPEED)

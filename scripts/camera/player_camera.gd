@@ -42,6 +42,10 @@ func _process(_delta: float) -> void:
 
 
 func _update_camera() -> void:
+	# Камера не должна уезжать за карту, даже если цель выброшена.
+	if not target.is_finite():
+		target = Vector3(0.0, 1.0, 0.0)
+	target = Vector3(clampf(target.x, -45.0, 45.0), clampf(target.y, -2.0, 30.0), clampf(target.z, -45.0, 45.0))
 	var offset := Vector3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)) * distance
 	camera.global_position = target + offset
 	camera.look_at(target, Vector3.UP)
