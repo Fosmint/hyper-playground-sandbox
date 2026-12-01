@@ -12,6 +12,7 @@ const DEFS := {
 	"barrel": {"label": "Бочка", "shape": "cylinder", "size": Vector3(0.3, 0.9, 0), "mass": 8.0, "friction": 0.7, "bounce": 0.05, "color": Color(0.7, 0.4, 0.3)},
 	"domino": {"label": "Домино", "shape": "box", "size": Vector3(0.12, 0.6, 0.3), "mass": 1.0, "friction": 0.6, "bounce": 0.0, "color": Color(0.9, 0.9, 0.85)},
 	"cannon": {"label": "Снаряд", "hidden": true, "shape": "sphere", "size": Vector3(0.25, 0, 0), "mass": 12.0, "friction": 0.5, "bounce": 0.1, "color": Color(0.7, 0.25, 0.25)},
+	"pistol": {"label": "Пистолет", "hidden": true, "shape": "box", "size": Vector3(0.05, 0.22, 0.14), "mass": 0.9, "friction": 0.7, "bounce": 0.05, "color": Color(0.20, 0.20, 0.24)},
 	"crate": {"label": "Ящик", "shape": "box", "size": Vector3(0.9, 0.9, 0.9), "mass": 14.0, "friction": 0.8, "bounce": 0.05, "color": Color(0.78, 0.58, 0.36)},
 	"log": {"label": "Бревно", "shape": "cylinder", "size": Vector3(0.2, 1.4, 0), "mass": 10.0, "friction": 0.8, "bounce": 0.05, "lie": true, "color": Color(0.55, 0.40, 0.30)},
 	"ball": {"label": "Мяч", "shape": "sphere", "size": Vector3(0.22, 0, 0), "mass": 0.6, "friction": 0.5, "bounce": 0.85, "color": Color(0.9, 0.45, 0.45)},

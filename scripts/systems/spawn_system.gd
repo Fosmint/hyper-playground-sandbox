@@ -4,6 +4,8 @@ extends Node
 signal counts_changed
 signal message(text: String)
 signal ragdoll_removed(ragdoll)
+signal ragdoll_damaged(ragdoll, amount: float)
+signal ragdoll_died(ragdoll, had_gun: bool)
 
 const MAX_RAGDOLLS := 6
 const MAX_OBJECTS := 40
@@ -37,6 +39,8 @@ func spawn_ragdoll(pos: Vector3, opts: Dictionary = {}):
 		r.skin_color = Color.html(str(opts["skin"]))
 	world_root.add_child(r)
 	r.build()
+	r.damaged.connect(func(amount: float, _part: String): ragdoll_damaged.emit(r, amount))
+	r.died.connect(func(had_gun: bool): ragdoll_died.emit(r, had_gun))
 	ragdolls.append(r)
 	counts_changed.emit()
 	return r

@@ -4,6 +4,9 @@ extends Node3D
 ## standing: активные моменты удерживают части вертикально + опорная сила на таз.
 ## controlled: поверх standing добавляются ход, поворот, прыжок (силы, без анимаций).
 
+signal damaged(amount: float, part: String)
+signal died(had_gun: bool)
+
 const Palette := preload("res://scripts/core/palette.gd")
 
 const WORLD_LAYER := 1
@@ -33,6 +36,14 @@ const LIMP_TIME := 2.0
 const LIMP_TILT := 0.35
 const GRACE_TIME := 1.5
 
+# Бой.
+const MAX_HEALTH := 100.0
+const HIT_STAGGER := 0.8          # сколько обмякает при сильном попадании, с
+const HIT_STAGGER_MIN := 15.0     # минимальный урон для обмякания
+const HIT_BODY_IMPULSE := 2.0     # доп. толчок тазу от попадания, Н*с
+const ARM_AIM_GAIN := 20.0        # жёсткость руки с пистолетом
+const GUN_MUZZLE := Vector3(0, -0.36, 0)  # дуло в системе нижней части правой руки
+
 var standing := false
 var controlled := false
 var move_input := Vector3.ZERO
@@ -41,6 +52,11 @@ var pants_color: Color = Palette.random_pants()
 var skin_color: Color = Palette.random_skin()
 var parts: Dictionary = {}
 var total_mass := 0.0
+var health := MAX_HEALTH
+var dead := false
+var armed := false
+var first_person := false
+var aim_dir := Vector3(0, 0, -1)   # куда целится персонаж (задаёт main)
 
 var _shirt: StandardMaterial3D
 var _pants: StandardMaterial3D
@@ -54,6 +70,8 @@ var _jump_cd := 0.0
 var _grounded := false
 var _walk_ramp := 0.0
 var _feet_slick := false
+var _gun: Node3D
+var _flash: MeshInstance3D
 
 
 func build() -> void:
@@ -63,6 +81,7 @@ func build() -> void:
 	_shoe = Palette.flat(Palette.SHOE)
 	_add_parts()
 	_add_face()
+	_build_gun()
 	_add_joints()
 	_disable_self_collision()
 	set_standing(false)
@@ -203,6 +222,8 @@ func _disable_self_collision() -> void:
 
 
 func set_standing(on: bool) -> void:
+	if on and dead:
+		return
 	standing = on
 	_limp = 0.0
 	_grace = GRACE_TIME if on else 0.0
@@ -216,12 +237,16 @@ func toggle_standing() -> void:
 
 
 func set_controlled(on: bool) -> void:
+	if on and dead:
+		return
 	controlled = on
 	if on:
 		set_standing(true)
 	else:
 		move_input = Vector3.ZERO
 		_release_walk()
+		set_armed(false)
+		set_first_person(false)
 		for p in parts.values():
 			p.can_sleep = not standing
 
@@ -271,12 +296,24 @@ func _physics_process(delta: float) -> void:
 
 func _balance() -> void:
 	# Моменты, возвращающие каждую часть в вертикальное положение (PD-регулятор).
-	for p in parts.values():
-		var body: RigidBody3D = p
+	var right := aim_dir.cross(Vector3.UP)
+	right = right.normalized() if right.length() > 0.1 else Vector3.RIGHT
+	for n in parts:
+		var body: RigidBody3D = parts[n]
 		var w: float = body.get_meta("gain")
 		var inertia: float = body.get_meta("inertia")
-		var err := body.global_transform.basis.y.cross(Vector3.UP)
+		var target := Vector3.UP
+		var aiming_arm: bool = armed and (n == "arm_up_r" or n == "arm_low_r")
+		if aiming_arm:
+			# Ось руки (вверх -> плечо, вниз -> кисть) направляется так, чтобы кисть смотрела в цель.
+			w = ARM_AIM_GAIN
+			target = -aim_dir
+			body.apply_central_force(Vector3.UP * body.mass * GRAVITY)
+		var err := body.global_transform.basis.y.cross(target)
 		var torque := (err * w * w - body.angular_velocity * 1.6 * w) * inertia
+		if aiming_arm:
+			# Крен: пистолет не должен лежать на боку.
+			torque += body.global_transform.basis.x.cross(right) * w * w * 0.5 * inertia
 		body.apply_torque(torque)
 
 
@@ -301,6 +338,8 @@ func _walk(delta: float) -> void:
 	if dir.length() > 1.0:
 		dir = dir.normalized()
 	if dir.length() < 0.08:
+		if armed:
+			_turn_toward(_aim_flat())
 		_release_walk()
 		return
 	_set_feet_slick(true)
@@ -322,7 +361,7 @@ func _walk(delta: float) -> void:
 				continue
 			var b: RigidBody3D = parts[n]
 			b.apply_central_force(acc * b.mass)
-	_turn_toward(dir)
+	_turn_toward(_aim_flat() if armed else dir)
 	_swing_legs(delta, dir)
 
 
@@ -352,6 +391,132 @@ func _swing_legs(delta: float, dir: Vector3) -> void:
 		var arm: RigidBody3D = parts["arm_up_" + s]
 		var a_inertia: float = arm.get_meta("inertia")
 		arm.apply_torque(axis * (-wave * side * a_inertia * ARM_SWING_TORQUE))
+
+
+func _aim_flat() -> Vector3:
+	var f := Vector3(aim_dir.x, 0.0, aim_dir.z)
+	if f.length() < 0.05:
+		return Vector3(0, 0, -1)
+	return f.normalized()
+
+
+func get_part_rids() -> Array[RID]:
+	return _rids
+
+
+# ---------- Оружие и бой ----------
+
+func _gun_box(size: Vector3, pos: Vector3, mat: Material) -> void:
+	var mi := MeshInstance3D.new()
+	var m := BoxMesh.new()
+	m.size = size
+	mi.mesh = m
+	mi.material_override = mat
+	mi.position = pos
+	_gun.add_child(mi)
+
+
+func _build_gun() -> void:
+	# Пистолет закреплён на нижней части правой руки: ствол вдоль -Y руки, рукоять вниз (+Z).
+	var arm: RigidBody3D = parts["arm_low_r"]
+	_gun = Node3D.new()
+	_gun.visible = false
+	arm.add_child(_gun)
+	_gun_box(Vector3(0.035, 0.20, 0.045), Vector3(0, -0.24, 0), Palette.flat(Color(0.20, 0.20, 0.24)))
+	_gun_box(Vector3(0.03, 0.045, 0.08), Vector3(0, -0.17, 0.055), Palette.flat(Color(0.42, 0.30, 0.22)))
+	var fm := StandardMaterial3D.new()
+	fm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	fm.albedo_color = Color(1.0, 0.85, 0.35)
+	_flash = MeshInstance3D.new()
+	var m := BoxMesh.new()
+	m.size = Vector3(0.07, 0.10, 0.07)
+	_flash.mesh = m
+	_flash.material_override = fm
+	_flash.position = Vector3(0, -0.40, 0)
+	_flash.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_flash.visible = false
+	_gun.add_child(_flash)
+
+
+func set_armed(on: bool) -> void:
+	armed = on and not dead
+	if _gun != null:
+		_gun.visible = armed
+	if not armed and _flash != null:
+		_flash.visible = false
+
+
+func set_first_person(on: bool) -> void:
+	first_person = on
+	if parts.has("head"):
+		var head: RigidBody3D = parts["head"]
+		head.visible = not on
+
+
+func get_muzzle() -> Vector3:
+	var arm: RigidBody3D = parts["arm_low_r"]
+	return arm.global_transform * GUN_MUZZLE
+
+
+func get_gun_position() -> Vector3:
+	var arm: RigidBody3D = parts["arm_low_r"]
+	return arm.global_transform * Vector3(0, -0.24, 0)
+
+
+## Отдача: вспышка, подброс руки, лёгкий толчок корпуса назад.
+func recoil() -> void:
+	if _flash != null:
+		_flash.visible = true
+		get_tree().create_timer(0.04).timeout.connect(_hide_flash)
+	var hand: RigidBody3D = parts["arm_low_r"]
+	hand.apply_impulse(Vector3.UP * 0.35, hand.global_transform.basis * GUN_MUZZLE)
+	var torso: RigidBody3D = parts["torso"]
+	torso.apply_central_impulse(-aim_dir * 0.8)
+
+
+func _hide_flash() -> void:
+	if _flash != null and is_instance_valid(_flash):
+		_flash.visible = false
+
+
+func _damage_mult(pname: String) -> float:
+	if pname == "head":
+		return 3.0
+	if pname == "torso" or pname == "pelvis":
+		return 1.0
+	if pname.begins_with("foot_"):
+		return 0.4
+	return 0.5
+
+
+## Попадание пули. Возвращает true, если персонаж убит этим попаданием.
+func take_hit(part_name: String, damage: float, dir: Vector3) -> bool:
+	if dead:
+		return false
+	var amount := damage * _damage_mult(part_name)
+	health = maxf(health - amount, 0.0)
+	damaged.emit(amount, part_name)
+	if health <= 0.0:
+		_die()
+		return true
+	if amount >= HIT_STAGGER_MIN and (standing or controlled):
+		_limp = HIT_STAGGER
+		_release_walk()
+	var pelvis: RigidBody3D = parts["pelvis"]
+	pelvis.apply_central_impulse(dir * HIT_BODY_IMPULSE)
+	return false
+
+
+func _die() -> void:
+	dead = true
+	var had_gun := armed
+	set_armed(false)
+	controlled = false
+	move_input = Vector3.ZERO
+	set_first_person(false)
+	set_standing(false)
+	_release_walk()
+	died.emit(had_gun)
 
 
 func _release_walk() -> void:

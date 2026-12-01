@@ -9,6 +9,7 @@ const InteractionScript := preload("res://scripts/systems/interaction_system.gd"
 const SaveScript := preload("res://scripts/systems/save_system.gd")
 const SettingsScript := preload("res://scripts/systems/settings_system.gd")
 const UIScript := preload("res://scripts/ui/game_ui.gd")
+const WeaponScript := preload("res://scripts/weapons/weapon_system.gd")
 
 var cam_rig
 var spawn
@@ -17,9 +18,11 @@ var ui
 var mobile
 var saver
 var settings
+var weapon
 var sun: DirectionalLight3D
 var controlled = null
 var _zoom_dir := 0.0
+var _fp := false
 
 
 func _ready() -> void:
@@ -141,6 +144,12 @@ func _build_systems() -> void:
 	saver.spawn = spawn
 	add_child(saver)
 
+	weapon = WeaponScript.new()
+	weapon.camera = cam_rig.camera
+	weapon.cam_rig = cam_rig
+	weapon.world_root = self
+	add_child(weapon)
+
 	ui = UIScript.new()
 	add_child(ui)
 
@@ -155,6 +164,9 @@ func _build_systems() -> void:
 	mobile.orbit.connect(cam_rig.orbit)
 	mobile.zoom.connect(cam_rig.zoom)
 	mobile.joystick.connect(_on_joystick)
+	mobile.fire_button = ui.get_fire_button()
+	mobile.tap_buttons = ui.get_tap_buttons()
+	mobile.fire_changed.connect(_on_fire_changed)
 
 	ui.zoom_hold.connect(func(d: float): _zoom_dir = d)
 	ui.spawn_character_pressed.connect(_on_spawn_character)
@@ -167,6 +179,11 @@ func _build_systems() -> void:
 	ui.stand_pressed.connect(_on_stand_pressed)
 	ui.control_pressed.connect(_on_control_pressed)
 	ui.jump_pressed.connect(_on_jump_pressed)
+	ui.fire_down.connect(weapon.fire_down)
+	ui.fire_up.connect(weapon.fire_up)
+	ui.reload_pressed.connect(weapon.reload)
+	ui.weapon_toggle_pressed.connect(_on_weapon_toggle)
+	ui.view_toggle_pressed.connect(_on_view_toggle)
 	ui.clear_pressed.connect(_on_clear)
 	ui.save_pressed.connect(func(): saver.save_game())
 	ui.load_pressed.connect(func(): saver.load_game())
@@ -182,6 +199,10 @@ func _build_systems() -> void:
 	spawn.message.connect(ui.show_toast)
 	spawn.ragdoll_removed.connect(_on_ragdoll_removed)
 	spawn.ragdoll_removed.connect(interaction.on_ragdoll_removed)
+	spawn.ragdoll_damaged.connect(_on_ragdoll_damaged)
+	spawn.ragdoll_died.connect(_on_ragdoll_died)
+	weapon.ammo_changed.connect(ui.set_ammo)
+	weapon.hit_confirmed.connect(ui.show_hit_marker)
 	_refresh_counts()
 
 
@@ -189,9 +210,13 @@ func _process(delta: float) -> void:
 	if _zoom_dir != 0.0:
 		cam_rig.zoom(-_zoom_dir * 6.0 * delta)
 	if controlled != null and is_instance_valid(controlled):
-		var c: Vector3 = controlled.get_center()
-		var goal := Vector3(c.x, c.y * 0.5 + 0.5, c.z)
-		cam_rig.target = cam_rig.target.lerp(goal, 1.0 - exp(-8.0 * delta))
+		if _fp:
+			var head: Vector3 = controlled.parts["head"].global_position
+			cam_rig.fp_origin = cam_rig.fp_origin.lerp(head, 1.0 - exp(-30.0 * delta))
+		else:
+			var c: Vector3 = controlled.get_center()
+			var goal := Vector3(c.x, c.y * 0.5 + 0.5, c.z)
+			cam_rig.target = cam_rig.target.lerp(goal, 1.0 - exp(-8.0 * delta))
 
 
 func _physics_process(_delta: float) -> void:
@@ -200,12 +225,20 @@ func _physics_process(_delta: float) -> void:
 	if not is_instance_valid(controlled):
 		controlled = null
 		ui.set_control_state(false)
+		_exit_combat()
 		return
 	var j: Vector2 = mobile.get_joy()
 	var yaw: float = cam_rig.yaw
 	var fwd := Vector3(-sin(yaw), 0.0, -cos(yaw))
 	var right := Vector3(cos(yaw), 0.0, -sin(yaw))
 	controlled.move_input = right * j.x + fwd * -j.y
+	if controlled.armed:
+		# Рука целится из дула в точку под перекрестием.
+		var to_aim: Vector3 = weapon.aim_point - controlled.get_muzzle()
+		if to_aim.length() > 1.0:
+			controlled.aim_dir = to_aim.normalized()
+		else:
+			controlled.aim_dir = -cam_rig.camera.global_transform.basis.z
 
 
 func _on_joystick(dir: Vector2, delta: float) -> void:
@@ -240,10 +273,68 @@ func _on_spawn_vehicle() -> void:
 func _set_controlled(r) -> void:
 	if controlled != null and is_instance_valid(controlled):
 		controlled.set_controlled(false)
+	_exit_combat()
 	controlled = r
 	if r != null:
 		r.set_controlled(true)
+		ui.set_health(r.health, r.MAX_HEALTH)
 	ui.set_control_state(r != null)
+
+
+func _exit_combat() -> void:
+	weapon.set_shooter(null)
+	_set_fp(false)
+	ui.set_armed_state(false)
+
+
+func _set_fp(on: bool) -> void:
+	_fp = on
+	cam_rig.set_first_person(on)
+	ui.set_view_text(on)
+	if controlled != null and is_instance_valid(controlled):
+		controlled.set_first_person(on)
+		if on:
+			cam_rig.fp_origin = controlled.parts["head"].global_position
+
+
+func _on_fire_changed(on: bool) -> void:
+	if on:
+		weapon.fire_down()
+	else:
+		weapon.fire_up()
+
+
+func _on_weapon_toggle() -> void:
+	if controlled == null or not is_instance_valid(controlled):
+		return
+	var on: bool = not controlled.armed
+	controlled.set_armed(on)
+	weapon.set_shooter(controlled if on else null)
+	ui.set_armed_state(on)
+
+
+func _on_view_toggle() -> void:
+	if controlled == null or not is_instance_valid(controlled):
+		return
+	_set_fp(not _fp)
+
+
+func _on_ragdoll_damaged(r, amount: float) -> void:
+	if r == controlled:
+		ui.flash_damage(amount)
+		ui.set_health(r.health, r.MAX_HEALTH)
+
+
+func _on_ragdoll_died(r, had_gun: bool) -> void:
+	if had_gun:
+		# Оружие выпадает из руки.
+		spawn.spawn_object("pistol", r.get_gun_position())
+	if r == controlled:
+		ui.set_health(0.0, r.MAX_HEALTH)
+		ui.show_toast("Персонаж погиб")
+		_set_controlled(null)
+	if interaction.selected == r:
+		ui.set_selection(r)
 
 
 func _on_control_pressed() -> void:
@@ -267,6 +358,7 @@ func _on_ragdoll_removed(r) -> void:
 	if r == controlled:
 		controlled = null
 		ui.set_control_state(false)
+		_exit_combat()
 
 
 func _on_stand_pressed() -> void:
@@ -312,6 +404,20 @@ func _selftest() -> void:
 	await get_tree().create_timer(0.3).timeout
 	var bp: Vector3 = box.global_position
 	print("OOBTEST ", "PASS" if Vector2(bp.x, bp.z).length() < 40.0 else "FAIL", " pos=", bp)
+
+	# Стрельба: две пули в торс стоящей цели должны снять здоровье и толкнуть тело.
+	var target = spawn.spawn_ragdoll(Vector3(8, 1.2, 8))
+	target.set_standing(true)
+	await get_tree().create_timer(2.0).timeout
+	var tc: Vector3 = target.get_center()
+	var torso_start: Vector3 = target.parts["torso"].global_position
+	for k in 2:
+		weapon.spawn_bullet(Vector3(tc.x, tc.y + 0.3, tc.z + 5.0), Vector3(0, 0, -1), 0.0)
+		await get_tree().create_timer(0.05).timeout
+	await get_tree().create_timer(0.5).timeout
+	var shot_ok: bool = target.health < 100.0
+	print("GUNTEST ", "PASS" if shot_ok else "FAIL", " hp=", target.health, " torso_moved=", target.parts["torso"].global_position.distance_to(torso_start))
+	spawn.remove_ragdoll(target)
 
 	var c0: Vector3 = car.get_center()
 	print("CARMOTOR ", car.cycle_motor())
